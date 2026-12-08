@@ -9,7 +9,7 @@ class SpaceXBoosterEnv(gym.Env):
         "render_fps": 60
     }
 
-    def __init__(self, render_mode: None, wind_scale=1.5):
+    def __init__(self, render_mode = None, wind_scale=1.5):
         super().__init__()
         self.render_mode = render_mode
         self.wind_scale = wind_scale
@@ -41,7 +41,7 @@ class SpaceXBoosterEnv(gym.Env):
         self.state = None
         self.prev_shaping = None
         self.steps = 0
-        self.max_steps = 900
+        self.max_steps = 1200
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
@@ -53,6 +53,7 @@ class SpaceXBoosterEnv(gym.Env):
         omega = self.np_random.uniform(-0.6, 0.6)
         fuel = 1.0
         wind = self.np_random.uniform(-1.0, 1.0) * self.wind_scale
+        self.base_wind = wind  # gusts fluctuate around this per-episode value
 
         self.state = np.array([x, y, vx, vy, theta, omega, fuel, wind], dtype=np.float32)
         self.steps = 0
@@ -75,10 +76,16 @@ class SpaceXBoosterEnv(gym.Env):
 
     def _compute_shaping(self, s):
         x, y, vx, vy, theta, omega, fuel, _ = s
-        dist_norm = np.hypot(x / 50.0, y / 50.0)
+        dist_norm = np.hypot(x / 30.0, y / 50.0)
         target_vy = -np.clip(0.25 * y + 1.5, 1.5, 25.0)
-        speed_err = abs(vy - target_vy) / 20.0 + abs(vx) / 20.0
-        angle_err = abs(theta) + 0.25 * abs(omega)
+        # Ideal sideways speed: head toward the pad, slowing as you get close.
+        # The speed limit shrinks from 8 (high up) to 1.5 (at the ground) so it arrives slowly.
+        max_vx = 1.5 + 6.5 * np.clip(y / 40.0, 0.0, 1.0)
+        target_vx = -np.clip(0.2 * x, -max_vx, max_vx)
+        speed_err = abs(vy - target_vy) / 20.0 + abs(vx - target_vx) / 20.0
+        # Tilt is needed to steer when high up; it only matters fully near the ground
+        near_ground = np.clip(1.0 - y / 40.0, 0.0, 1.0)
+        angle_err = (0.25 + 0.75 * near_ground) * abs(theta) + 0.25 * abs(omega)
         return -100.0 * dist_norm - 30.0 * speed_err - 40.0 * angle_err + 10.0 * fuel
 
     def step(self, action):
@@ -95,11 +102,12 @@ class SpaceXBoosterEnv(gym.Env):
         else:
             fuel = max(0.0, fuel - self.fuel_burn_rate * throttle * self.dt)
 
-        wind = float(np.clip(
-            wind + self.np_random.normal(0.0, 0.15),
-            -self.wind_scale * 2.0,
-            self.wind_scale * 2.0,
-        ))
+        # Smooth gusts (Ornstein-Uhlenbeck): pulled back toward base_wind, noise scaled by sqrt(dt)
+        wind = float(
+            wind
+            + 0.5 * (self.base_wind - wind) * self.dt
+            + 0.5 * self.wind_scale * np.sqrt(self.dt) * self.np_random.normal()
+        )
 
         thrust_acc = throttle * self.max_thrust_acc
         ax_thrust = -thrust_acc * np.sin(theta)
@@ -151,7 +159,7 @@ class SpaceXBoosterEnv(gym.Env):
                 reward -= 150.0
             terminated = True
         elif self.steps >= self.max_steps:
-            reward -= 50.0
+            reward -= 150.0
             truncated = True
 
         if self.render_mode == "human":
@@ -209,8 +217,10 @@ class SpaceXBoosterEnv(gym.Env):
 
         if throttle > 0.02:
             flame_len = int(throttle * 28)
-            nozzle_angle = theta + gimbal * 0.25
-            fx = int(cx + np.sin(nozzle_angle) * flame_len)
+            # Local (unrotated) frame: flame points straight down, offset only by gimbal.
+            # Positive gimbal spins the nose left (CCW), so the exhaust deflects left.
+            nozzle_angle = gimbal * 0.25
+            fx = int(cx - np.sin(nozzle_angle) * flame_len)
             fy = int(cy + rocket_h // 2 + np.cos(nozzle_angle) * flame_len)
             pygame.draw.line(
                 surf, (255, 130, 30),
@@ -218,7 +228,7 @@ class SpaceXBoosterEnv(gym.Env):
                 max(3, int(throttle * 8)),
             )
 
-        rot_surf = pygame.transform.rotate(surf, np.degrees(-theta))
+        rot_surf = pygame.transform.rotate(surf, np.degrees(theta))
         rect = rot_surf.get_rect(center=(rx, ry))
         self.screen.blit(rot_surf, rect.topleft)
 

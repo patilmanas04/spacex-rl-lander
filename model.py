@@ -28,3 +28,29 @@ class ActorCritic(nn.Module):
             nn.Tanh(),
             nn.Linear(hidden_dim, 1)
         )
+
+    def get_value(self, obs: torch.Tensor) -> torch.Tensor:
+        """Return state value V(s) with shape (batch_size,)."""
+        return self.critic(obs).squeeze(-1)
+
+    def get_action_and_value(self, obs: torch.Tensor, action: torch.Tensor | None = None):
+        """
+        Sample an action (if action is None) or evaluate a given action.
+        Returns: action, log_prob, entropy, value
+        """
+
+        mean = self.actor(obs)
+
+        # Clamp log_std so standard deviation stays well-behaved (never 0 or exploding)
+        std = torch.exp(torch.clamp(self.log_std, min=-2.5, max=1.0)).expand_as(mean)
+
+        dist = Normal(mean, std)
+        if action is None:
+            action = dist.sample()
+
+        # Sum log_prob across action dimensions (throttle + gimbal)
+        log_prob = dist.log_prob(action).sum(dim=-1)
+        entropy = dist.entropy().sum(dim=-1)
+        value = self.critic(obs).squeeze(-1)
+
+        return action, log_prob, entropy, value
